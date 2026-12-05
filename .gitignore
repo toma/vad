@@ -1,5 +1,5 @@
 node_modules/
-dist/
+# dist/ is shipped so a Git install works without an install-time compiler.
 *.tsbuildinfo
 *.log
 

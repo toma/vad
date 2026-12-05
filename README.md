@@ -1,181 +1,108 @@
 # vad
 
-> Embeddable realtime voice activity detection and end-of-turn detection for Node and Bun.
-
-[![npm](https://img.shields.io/npm/v/@toma.com/vad.svg)](https://www.npmjs.com/package/@toma.com/vad)
-[![CI](https://github.com/toma-so/vad/actions/workflows/ci.yml/badge.svg)](https://github.com/toma-so/vad/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-
-A small, dependency-light TypeScript library that wraps two ONNX models:
-
-- **VAD** — stream audio frames and get per-input speaking / not-speaking state. Powered by [Silero VAD v5](https://github.com/snakers4/silero-vad).
-- **End-of-Turn (EOT)** — given a short chat transcript, get the probability the user has finished their turn. Powered by the [LiveKit turn-detector](https://huggingface.co/livekit/turn-detector).
-
-The library **does not bundle model weights**. You point each detector at local ONNX files that you've downloaded ahead of time — no network access is required at runtime when the paths are local.
+Tell a pause from the end of a turn. `RealtimeVAD` takes raw audio and reports whether someone is speaking. `EndOfTurnDetector` takes a transcript and estimates whether the speaker has finished their thought. Use either on its own: the first needs no transcript and the second never sees the audio. Neither records sound or transcribes speech.
 
 ## Install
 
-```bash
-npm i @toma.com/vad
-# or
-bun add @toma.com/vad
+Install from GitHub with **Bun** or **npm** (choose one):
+
+```sh
+bun add github:toma/vad
 ```
 
-Requires Node ≥ 18 or Bun ≥ 1.3.
-
-## Get the model files
-
-Download once from HuggingFace (or vendor them into your repo / container image):
-
-```bash
-# Silero VAD v5
-curl -L -o silero_vad.onnx \
-  https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx
-
-# LiveKit turn-detector (model + tokenizer)
-mkdir -p turn-detector
-curl -L -o turn-detector/model_quantized.onnx \
-  https://huggingface.co/livekit/turn-detector/resolve/main/model_quantized.onnx
-curl -L -o turn-detector/tokenizer.json \
-  https://huggingface.co/livekit/turn-detector/resolve/main/tokenizer.json
-curl -L -o turn-detector/tokenizer_config.json \
-  https://huggingface.co/livekit/turn-detector/resolve/main/tokenizer_config.json
-curl -L -o turn-detector/special_tokens_map.json \
-  https://huggingface.co/livekit/turn-detector/resolve/main/special_tokens_map.json
+```sh
+npm install github:toma/vad
 ```
 
-## Realtime VAD
+Import as `@toma.com/vad`. The Git package ships JavaScript and TypeScript declarations, not model weights. Use Bun 1.3+ or Node on a platform supported by [ONNX Runtime for Node](https://onnxruntime.ai/docs/get-started/with-javascript/node.html); the quickstart below was tested with Bun and Node 22 on macOS arm64.
 
-```ts
+## First result: detect silence
+
+Download the [Silero speech model](https://huggingface.co/onnx-community/silero-vad) once. This URL pins the file used in the example. You don't need the turn detector or a microphone.
+
+```sh
+curl -fL -o silero_vad.onnx https://huggingface.co/onnx-community/silero-vad/resolve/e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model.onnx
+```
+
+Save this as `first-frame.mjs` beside the model, then run `bun first-frame.mjs` or `node first-frame.mjs` from that directory:
+
+```js
+import { Buffer } from "node:buffer";
+import { resolve } from "node:path";
 import { RealtimeVAD } from "@toma.com/vad";
 
 const vad = new RealtimeVAD({
-  modelPath: "/abs/path/to/silero_vad.onnx",
-  format: "pcm_16000",        // or "mulaw_8000"
-  frameDurationMs: 80,
-  inputs: [
-    {
-      label: "default",
-      positiveSpeechThreshold: 0.5,
-      negativeSpeechThreshold: 0.2,
-      lookbackFrames: 5,
-    },
-  ],
+  modelPath: resolve("silero_vad.onnx"),
+  format: "pcm_16000",
+  frameDurationMs: 32,
 });
 
-// Feed raw PCM (or mu-law) frames as Buffers as they arrive.
-const result = await vad.onMessage(audioBuffer);
-if (result) {
-  for (const out of result.outputs) {
-    console.log(out.label, out.isSpeaking);
-  }
-}
-
-await vad.destroy();
-```
-
-You can also drive the loop yourself with `push(buffer, timestamp)` followed by `await run()` if you want to decouple ingestion from inference.
-
-Define multiple entries in `inputs` to get independent detectors over the same audio (e.g. a sensitive detector and a strict detector running in parallel).
-
-### Output shape
-
-```ts
-{
-  start: 1717000000000,   // earliest sample timestamp processed in this batch
-  end:   1717000000123,   // wall-clock time when processing finished
-  latency: 7,             // ms spent in inference
-  outputs: [{ label: "default", isSpeaking: true }],
+try {
+  const silence = Buffer.alloc(1024); // 512 mono PCM16 samples = 32 ms at 16 kHz
+  let batch;
+  for (let i = 0; i < 8; i++) batch = await vad.onMessage(silence);
+  const { label, isSpeaking } = batch.outputs[0];
+  console.log(label, isSpeaking); // default false
+} finally {
+  await vad.destroy();
 }
 ```
 
-## End-of-turn detection
+For live audio, replace the zero-filled buffer with successive chunks from **one** stream. Pass raw, sample-aligned 16 kHz mono PCM16 little-endian (`pcm_16000`) or 8 kHz mono G.711 µ-law (`mulaw_8000`, the default). Don't send a WAV header, encoded file, or base64 text. Await each call in order and use a separate detector per speaker or stream. `onMessage` returns `undefined` until a full frame is buffered; that means **not enough audio yet**, not “silence.”
 
-```ts
+## When a pause isn't a turn
+
+Someone saying “I can do Thursday … after lunch” may stop making sound without being done. Use the audio detector to find a pause. If you have a transcript and a compatible model you're licensed to run, `EndOfTurnDetector` can score the words before you decide to reply.
+
+```js
 import { EndOfTurnDetector } from "@toma.com/vad";
 
-const eot = new EndOfTurnDetector({
-  modelPath: "/abs/path/to/turn-detector/model_quantized.onnx",
-  tokenizerPath: "/abs/path/to/turn-detector", // directory with tokenizer.json
-  queueDepth: 3,                                // optional load-shedding limit
-});
-
-const { endOfTurnProbability } = await eot.detect({
-  context: [
-    { role: "user",      content: "what time do you open" },
-    { role: "assistant", content: "we open at 9am"        },
-    { role: "user",      content: "and on weekends"       },
-  ],
-});
-
-await eot.destroy();
+// Supply a compatible local ONNX model and its matching tokenizer directory.
+export async function scoreTurn(modelPath, tokenizerPath) {
+  const detector = new EndOfTurnDetector({ modelPath, tokenizerPath, queueDepth: 3 });
+  try {
+    const { endOfTurnProbability } = await detector.detect({
+      context: [
+        { role: "assistant", content: "Which day works for you?" },
+        { role: "user", content: "I can do Thursday" },
+      ],
+    });
+    return endOfTurnProbability;
+  } finally {
+    await detector.destroy();
+  }
+}
 ```
 
-A value near `1` means the user has likely finished their turn; near `0` means they are likely to continue. If `queueDepth` is set and the inference queue is saturated, `detect()` sheds load and returns a neutral `0.5` without blocking.
+A score near `1` favors a completed turn; a score near `0` favors waiting. `0.5` is also the fallback for a full queue, an observed cancellation, or an inference error. Don't treat it as proof the person stopped. In a service, reuse the detector and call `destroy()` on shutdown. A local tokenizer directory (`tokenizer.json` and `tokenizer_config.json`) avoids fetching a tokenizer by repository ID.
 
-## API reference
+## API at a glance
 
-### `new RealtimeVAD(params)`
+| API | What to expect |
+| --- | --- |
+| `RealtimeVAD.onMessage(buffer)` | Ingest and process. A completed batch contains `start` and `end` wall-clock timestamps, `latency` in milliseconds, and one `{ label, isSpeaking }` per threshold profile. |
+| `RealtimeVAD.push(buffer, timestamp)` / `await run()` | Supply your own origin timestamp and drain complete frames separately. `run()` returns an empty array if no frame is ready. |
+| `new RealtimeVAD({ inputs, … })` | Evaluate several named threshold profiles on the **same** audio. The default profile is `default`: positive `0.5`, negative `0.2`, lookback `5` frames. The default frame duration is `80` ms; the example uses `32` ms to match Silero's 512-sample window at 16 kHz. |
+| `Silero.process(samples)` | Lower-level speech probability for an `Int16Array`. Use 512 samples at 16 kHz rather than passing a long recording as one frame. |
+| `EndOfTurnDetector.detect({ context }, signal?)` | Scores recent user/assistant messages and returns `{ endOfTurnProbability }`. Supply your own transcription and turn-taking policy. |
+| `await detector.destroy()` | Release native model resources. Model sessions load lazily, on first inference. |
 
-| Param | Type | Default | Description |
-| --- | --- | --- | --- |
-| `modelPath` | `string` | — | **Required.** Absolute path to `silero_vad.onnx`. |
-| `format` | `"mulaw_8000" \| "pcm_16000"` | `"mulaw_8000"` | Encoding of the buffers you'll feed in. |
-| `frameDurationMs` | `number` | `80` | Analysis window in ms (min 30). |
-| `inputs` | `RealtimeVADOptionsInput[]` | one default | One or more detectors with independent thresholds. |
-| `verbose` | `boolean` | `false` | Log resolved options on startup. |
+## Develop
 
-Methods:
-
-- `onMessage(buffer: Buffer): Promise<VADOutputType | undefined>` — push audio + run inference in one call. Convenience entry-point. Resolves to `undefined` when there aren't enough buffered samples to fill a frame yet.
-- `push(buffer: Buffer, originTimestamp: number): void` — append audio to the internal buffer without running inference.
-- `run(): Promise<Array<{ label: string; isSpeaking: boolean; originTimestamp: number }>>` — slice all buffered audio into frames and emit per-label state.
-- `destroy(): Promise<void>` — release the ONNX session and clear internal buffers.
-
-### `new EndOfTurnDetector(params)`
-
-| Param | Type | Description |
-| --- | --- | --- |
-| `modelPath` | `string` | Absolute path to the turn-detector ONNX file. |
-| `tokenizerPath` | `string` | Path to a local directory containing `tokenizer.json` and `tokenizer_config.json`. A HuggingFace repo id also works but triggers a network fetch on first `detect()`. |
-| `queueDepth` | `number?` | If set, calls past this depth return `{ endOfTurnProbability: 0.5 }` immediately. |
-
-Methods:
-
-- `detect(input: { context: ChatMessage[] }, signal?: AbortSignal): Promise<{ endOfTurnProbability: number }>` — returns the EOT probability. Returns a neutral `0.5` if `signal` aborts or if `queueDepth` is exceeded.
-- `destroy(): Promise<void>` — release the ONNX session.
-
-## How it works
-
-- **`src/services/realtime.ts`** buffers incoming audio, slices it into fixed-duration frames, runs each frame through Silero, applies per-label thresholds with a lookback window, and emits speaking / not-speaking state.
-- **`src/services/endOfTurn.ts`** folds and normalizes the chat context, applies the turn-detector chat template, runs the ONNX model, and softmaxes the final token's logits to read off the end-of-turn token probability.
-- **`src/utils/models/base.ts`** lazily creates one shared `InferenceSession` per model behind a semaphore (onnxruntime sessions are not safe to run concurrently), with optional bounded-queue load shedding.
-
-## Models & licenses
-
-This library does not bundle or redistribute any model weights. You bring your own copy of each model and it remains under its original license. All credit for the models goes to their authors.
-
-| Model | Used for | Source | License |
-| --- | --- | --- | --- |
-| Silero VAD v5 | Voice activity detection | [`onnx-community/silero-vad`](https://huggingface.co/onnx-community/silero-vad) ([upstream](https://github.com/snakers4/silero-vad)) | [MIT](https://github.com/snakers4/silero-vad/blob/master/LICENSE) |
-| LiveKit turn-detector | End-of-turn detection | [`livekit/turn-detector`](https://huggingface.co/livekit/turn-detector) | [Apache-2.0](https://huggingface.co/livekit/turn-detector) |
-
-## Credits
-
-The original implementation was written by hand by the maintainers and later refined with the help of AI tooling — refactoring into a reusable library, tightening tests, and improving the documentation.
-
-## Contributing
-
-```bash
-bun install
+```sh
+bun install --frozen-lockfile
 bun run typecheck
 bun run lint
 bun test
 bun run build
 ```
 
-Maintainers: [@anthonykrivonos](https://github.com/anthonykrivonos) (lead), [@ray-cj-huang](https://github.com/ray-cj-huang).
+The unit suite uses model doubles and doesn't need weights. To exercise the native runtime with a real model, use **First result** above. `dist/` is committed so Git installs don't run a compiler; rebuild it when changing `src/`.
 
-## License
+## Provenance and licenses
 
-[MIT](./LICENSE) © Toma
+Toma's original VAD service and embeddable library date to June 2026. Maintainers: [Anthony Krivonos](https://github.com/anthonykrivonos) and [Ray Huang](https://github.com/ray-cj-huang). The maintainers wrote the original implementation; AI tooling later assisted with refactoring, tests and documentation.
+
+- **Library code:** [MIT](./LICENSE). No model weights or recordings are included.
+- **Speech model:** [Silero VAD](https://github.com/snakers4/silero-vad), [MIT](https://huggingface.co/onnx-community/silero-vad/blob/e71cae966052b992a7eca6b17738916ce0eca4ec/LICENSE). The model is loaded from the path you supply.
+- **Turn model:** The adapter was written for [LiveKit's turn detector](https://huggingface.co/livekit/turn-detector). Its [model license](https://huggingface.co/livekit/turn-detector/blob/fba34c38ad5d30a63ebb83a9e6bf271cf4c91d67/LICENSE) permits those weights only with LiveKit Agents, not standalone or with other frameworks. This library's MIT license doesn't change those terms. The Silero quickstart does not use LiveKit weights.
