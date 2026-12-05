@@ -3,26 +3,14 @@ import {
   beforeAll,
   describe,
   expect,
-  mock,
   spyOn,
   test,
 } from "bun:test";
 
-const sharedMockInferenceSessionCreate = mock(() =>
-  Promise.resolve({ run: mock(), release: mock() }),
-);
-const sharedMockTensor = mock();
-
-mock.module("onnxruntime-node", () => ({
-  InferenceSession: { create: sharedMockInferenceSessionCreate },
-  Tensor: sharedMockTensor,
-}));
-
-mock.module("@huggingface/transformers", () => ({
-  AutoTokenizer: { from_pretrained: mock(() => Promise.resolve({})) },
-}));
-
 import { EndOfTurnDetector } from "../../src/services/endOfTurn";
+
+// buildDetector stubs the instance before inference. A process-wide Tensor
+// mock would also replace the real tensors used by the Silero tests.
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
