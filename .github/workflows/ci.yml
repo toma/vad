@@ -17,4 +17,10 @@ jobs:
       - run: bun run typecheck
       - run: bun run lint
       - run: bun test
-      - run: bun run build
+      - name: Verify the files shipped to Git consumers
+        run: |
+          rm -rf dist
+          bun run build
+          git diff --exit-code -- dist
+          test -z "$(git ls-files --others --exclude-standard -- dist)"
+          bun -e 'import { RealtimeVAD, EndOfTurnDetector } from "@toma.com/vad"; if (!RealtimeVAD || !EndOfTurnDetector) process.exit(1)'
